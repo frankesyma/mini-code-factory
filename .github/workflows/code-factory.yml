@@ -8,6 +8,7 @@ jobs:
   build-feature:
     if: github.event.label.name == 'agent-build'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
       pull-requests: write
@@ -30,7 +31,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
-        run: python factory/agent.py
+        run: python -u factory/agent.py
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v7
