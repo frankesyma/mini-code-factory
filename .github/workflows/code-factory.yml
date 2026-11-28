@@ -8,7 +8,7 @@ jobs:
   build-feature:
     if: github.event.label.name == 'agent-build'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write

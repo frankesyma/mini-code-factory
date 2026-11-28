@@ -59,7 +59,7 @@ def run_tests() -> str:
 
 # --- 2. RESILIENT MODEL CALLER WITH RETRY & FALLBACK ---
 
-def generate_with_fallback(client, contents, config, retries_per_model: int = 3):
+def generate_with_fallback(client, contents, config, retries_per_model: int = 2):
     last_err = None
     for model_name in MODELS:
         for attempt in range(1, retries_per_model + 1):
@@ -81,6 +81,11 @@ def generate_with_fallback(client, contents, config, retries_per_model: int = 3)
                     time.sleep(wait)
                 else:
                     raise
+            except Exception as e:
+                # Catch HTTP timeouts so we fail over instead of hanging
+                last_err = e
+                print(f"[TIMEOUT/NET] {model_name} stalled: {e}. Retrying/falling back...")
+                time.sleep(2)
         print(f"Switching fallback model from {model_name}...")
     raise last_err
 
@@ -91,7 +96,11 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
-    client = genai.Client(api_key=api_key)
+    # 30-second HTTP timeout (in ms) so stalled calls fail fast into fallback
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=30_000),
+    )
 
     system_instruction = (
         "You are an autonomous software engineering agent inside a CI/CD code factory. "
@@ -106,7 +115,6 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
     tools = [list_files, read_file, write_file, run_tests]
     tool_map = {fn.__name__: fn for fn in tools}
 
-    # Disable automatic SDK tool execution so we can log every step explicitly
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=tools,
@@ -128,16 +136,13 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         candidate = response.candidates[0]
         contents.append(candidate.content)
 
-        # Check if the model requested any tool calls
         function_calls = [part.function_call for part in candidate.content.parts if part.function_call]
 
         if not function_calls:
-            # Model finished and returned final text
             print("\n=== AGENT COMPLETED ===")
             print(response.text)
             return
 
-        # Execute each requested tool and append results back to conversation state
         response_parts = []
         for fc in function_calls:
             fn_name = fc.name
@@ -158,6 +163,7 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
             )
 
         contents.append(types.Content(role="user", parts=response_parts))
+        time.sleep(2)  # Brief breather between turns to stay under free-tier RPM
 
     raise RuntimeError(f"Agent exceeded MAX_STEPS ({MAX_STEPS}) without finishing.")
 
