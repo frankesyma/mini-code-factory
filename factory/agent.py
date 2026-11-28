@@ -10,6 +10,7 @@ from google.genai import errors, types
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_STEPS = 10  # Hard circuit breaker to prevent runaway loops
 MODELS = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.0-flash"]
+RETRYABLE_CODES = {429, 500, 502, 503, 504}
 
 # --- 1. DEFINE SANDBOX TOOLS FOR THE AGENT ---
 
@@ -57,6 +58,18 @@ def run_tests() -> str:
     status = "PASSED" if result.returncode == 0 else f"FAILED (exit code {result.returncode})"
     return f"TEST STATUS: {status}\n\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
 
+def preload_repo_context() -> str:
+    """Bundle src/ and test/ files into the initial prompt to minimize API round-trips."""
+    chunks = []
+    for folder in ("src", "test"):
+        folder_path = REPO_ROOT / folder
+        if not folder_path.exists():
+            continue
+        for p in sorted(folder_path.rglob("*.py")):
+            rel = p.relative_to(REPO_ROOT)
+            chunks.append(f"--- FILE: {rel} ---\n{p.read_text(encoding='utf-8')}")
+    return "\n\n".join(chunks) if chunks else "(No existing Python files in src/ or test/)"
+
 # --- 2. RESILIENT MODEL CALLER WITH RETRY & FALLBACK ---
 
 def generate_with_fallback(client, contents, config, retries_per_model: int = 2):
@@ -75,14 +88,13 @@ def generate_with_fallback(client, contents, config, retries_per_model: int = 2)
                 if e.code == 404:
                     print(f"[404] {model_name} unavailable/retired. Skipping immediately...")
                     break
-                if e.code in (429, 503):
+                if e.code in RETRYABLE_CODES:
                     wait = (2 ** attempt) + random.uniform(0.5, 2.0)
-                    print(f"[{e.code}] {model_name} busy/rate-limited. Sleeping {wait:.1f}s...")
+                    print(f"[{e.code}] {model_name} transient error. Sleeping {wait:.1f}s...")
                     time.sleep(wait)
                 else:
                     raise
             except Exception as e:
-                # Catch HTTP timeouts so we fail over instead of hanging
                 last_err = e
                 print(f"[TIMEOUT/NET] {model_name} stalled: {e}. Retrying/falling back...")
                 time.sleep(2)
@@ -96,18 +108,18 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
-    # 30-second HTTP timeout (in ms) so stalled calls fail fast into fallback
+    # 60-second HTTP timeout (in ms): enough time to generate code, fast enough to fail over
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=30_000),
+        http_options=types.HttpOptions(timeout=60_000),
     )
 
     system_instruction = (
         "You are an autonomous software engineering agent inside a CI/CD code factory. "
         "Your job is to implement the requested GitHub Issue cleanly in `src/` and add thorough unit tests in `test/`. "
         "Workflow rules:\n"
-        "1. Always inspect existing files with `list_files` and `read_file` first.\n"
-        "2. Write clean, typed Python code and matching pytest unit tests.\n"
+        "1. The current `src/` and `test/` files are already provided in the prompt—do not waste turns re-reading them unless needed.\n"
+        "2. Write clean, typed Python code and matching pytest unit tests using `write_file` (you may call `write_file` for multiple files in the same turn).\n"
         "3. You MUST call `run_tests` after making changes. If any test fails, analyze the error, fix the code, and re-run `run_tests`.\n"
         "4. Only provide your final summary response once `run_tests` reports TEST STATUS: PASSED."
     )
@@ -122,7 +134,13 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         temperature=0.2,
     )
 
-    prompt = f"Implement this GitHub Issue:\n\nTitle: {issue_title}\n\nSpecification:\n{issue_body}"
+    repo_snapshot = preload_repo_context()
+    prompt = (
+        f"Implement this GitHub Issue:\n\n"
+        f"Title: {issue_title}\n\n"
+        f"Specification:\n{issue_body}\n\n"
+        f"Current Repository Files:\n{repo_snapshot}"
+    )
     contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
 
     for step in range(1, MAX_STEPS + 1):
@@ -163,7 +181,7 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
             )
 
         contents.append(types.Content(role="user", parts=response_parts))
-        time.sleep(2)  # Brief breather between turns to stay under free-tier RPM
+        time.sleep(2)
 
     raise RuntimeError(f"Agent exceeded MAX_STEPS ({MAX_STEPS}) without finishing.")
 
