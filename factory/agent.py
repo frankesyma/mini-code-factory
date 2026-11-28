@@ -9,7 +9,7 @@ from google.genai import errors, types
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_STEPS = 10  # Hard circuit breaker to prevent runaway loops
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+MODELS = ["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.0-flash"]
 
 # --- 1. DEFINE SANDBOX TOOLS FOR THE AGENT ---
 
@@ -59,7 +59,7 @@ def run_tests() -> str:
 
 # --- 2. RESILIENT MODEL CALLER WITH RETRY & FALLBACK ---
 
-def generate_with_fallback(client, contents, config, retries_per_model: int = 2):
+def generate_with_fallback(client, contents, config, retries_per_model: int = 3):
     last_err = None
     for model_name in MODELS:
         for attempt in range(1, retries_per_model + 1):
@@ -72,6 +72,9 @@ def generate_with_fallback(client, contents, config, retries_per_model: int = 2)
                 )
             except errors.APIError as e:
                 last_err = e
+                if e.code == 404:
+                    print(f"[404] {model_name} unavailable/retired. Skipping immediately...")
+                    break
                 if e.code in (429, 503):
                     wait = (2 ** attempt) + random.uniform(0.5, 2.0)
                     print(f"[{e.code}] {model_name} busy/rate-limited. Sleeping {wait:.1f}s...")
