@@ -1,0 +1,137 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+from google import genai
+from google.genai import types
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MAX_STEPS = 10  # Hard circuit breaker to prevent runaway loops
+
+# --- 1. DEFINE SANDBOX TOOLS FOR THE AGENT ---
+
+def _safe_path(rel_path: str) -> Path:
+    """Prevent path traversal outside the repository."""
+    target = (REPO_ROOT / rel_path).resolve()
+    if not str(target).startswith(str(REPO_ROOT)):
+        raise ValueError(f"Access denied outside repo: {rel_path}")
+    return target
+
+def list_files() -> str:
+    """List all tracked/relevant files in the repository."""
+    files = []
+    for path in REPO_ROOT.rglob("*"):
+        if any(part.startswith(".") or part in ("__pycache__", ".venv") for part in path.parts):
+            continue
+        if path.is_file():
+            files.append(str(path.relative_to(REPO_ROOT)))
+    return "\n".join(sorted(files))
+
+def read_file(path: str) -> str:
+    """Read the text content of a file in the repository."""
+    target = _safe_path(path)
+    if not target.exists():
+        return f"Error: File '{path}' does not exist."
+    return target.read_text(encoding="utf-8")
+
+def write_file(path: str, content: str) -> str:
+    """Create or overwrite a file in the repository with new content."""
+    if path.startswith(".github/") or path.startswith("factory/"):
+        return "Error: Agent is not permitted to modify factory or workflow files."
+    target = _safe_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"Successfully wrote {len(content)} bytes to {path}."
+
+def run_tests() -> str:
+    """Execute the pytest test suite and return pass/fail status and output."""
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-v"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    status = "PASSED" if result.returncode == 0 else f"FAILED (exit code {result.returncode})"
+    return f"TEST STATUS: {status}\n\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+# --- 2. ORCHESTRATE THE AGENT LOOP ---
+
+def run_factory_loop(issue_title: str, issue_body: str) -> None:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+
+    client = genai.Client(api_key=api_key)
+
+    system_instruction = (
+        "You are an autonomous software engineering agent inside a CI/CD code factory. "
+        "Your job is to implement the requested GitHub Issue cleanly in `src/` and add thorough unit tests in `tests/`. "
+        "Workflow rules:\n"
+        "1. Always inspect existing files with `list_files` and `read_file` first.\n"
+        "2. Write clean, typed Python code and matching pytest unit tests.\n"
+        "3. You MUST call `run_tests` after making changes. If any test fails, analyze the error, fix the code, and re-run `run_tests`.\n"
+        "4. Only provide your final summary response once `run_tests` reports TEST STATUS: PASSED."
+    )
+
+    tools = [list_files, read_file, write_file, run_tests]
+    tool_map = {fn.__name__: fn for fn in tools}
+
+    # Disable automatic SDK tool execution so we can log every step explicitly
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        tools=tools,
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        temperature=0.2,
+    )
+
+    prompt = f"Implement this GitHub Issue:\n\nTitle: {issue_title}\n\nSpecification:\n{issue_body}"
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
+
+    for step in range(1, MAX_STEPS + 1):
+        print(f"\n--- [Agent Step {step}/{MAX_STEPS}] ---")
+        response = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=contents,
+            config=config,
+        )
+
+        candidate = response.candidates[0]
+        contents.append(candidate.content)
+
+        # Check if the model requested any tool calls
+        function_calls = [part.function_call for part in candidate.content.parts if part.function_call]
+
+        if not function_calls:
+            # Model finished and returned final text
+            print("\n=== AGENT COMPLETED ===")
+            print(response.text)
+            return
+
+        # Execute each requested tool and append results back to conversation state
+        response_parts = []
+        for fc in function_calls:
+            fn_name = fc.name
+            fn_args = dict(fc.args) if fc.args else {}
+            print(f"Tool Call -> {fn_name}({fn_args})")
+
+            try:
+                output = tool_map[fn_name](**fn_args)
+            except Exception as exc:
+                output = f"Tool execution error: {exc}"
+
+            print(f"Tool Result -> {output[:200]}{'...' if len(output) > 200 else ''}")
+            response_parts.append(
+                types.Part.from_function_response(
+                    name=fn_name,
+                    response={"result": output},
+                )
+            )
+
+        contents.append(types.Content(role="user", parts=response_parts))
+
+    raise RuntimeError(f"Agent exceeded MAX_STEPS ({MAX_STEPS}) without finishing.")
+
+if __name__ == "__main__":
+    title = os.environ.get("ISSUE_TITLE", "Add subtract function")
+    body = os.environ.get("ISSUE_BODY", "Add subtract(a, b) to src/calculator.py and test it.")
+    run_factory_loop(title, body)

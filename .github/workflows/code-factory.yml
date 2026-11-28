@@ -1,0 +1,44 @@
+name: Code Factory Agent Loop
+
+on:
+  issues:
+    types: [labeled]
+
+jobs:
+  build-feature:
+    if: github.event.label.name == 'agent-build'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Agent Loop
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: python factory/agent_loop.py
+
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "feat: implement issue #${{ github.event.issue.number }}"
+          branch: "factory/issue-${{ github.event.issue.number }}"
+          title: "feat: ${{ github.event.issue.title }}"
+          body: |
+            Automated implementation generated and verified against `pytest` by the Code Factory agent loop.
+            Closes #${{ github.event.issue.number }}
