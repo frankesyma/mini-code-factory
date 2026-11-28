@@ -1,12 +1,15 @@
 import os
+import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_STEPS = 10  # Hard circuit breaker to prevent runaway loops
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
 
 # --- 1. DEFINE SANDBOX TOOLS FOR THE AGENT ---
 
@@ -54,7 +57,31 @@ def run_tests() -> str:
     status = "PASSED" if result.returncode == 0 else f"FAILED (exit code {result.returncode})"
     return f"TEST STATUS: {status}\n\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
 
-# --- 2. ORCHESTRATE THE AGENT LOOP ---
+# --- 2. RESILIENT MODEL CALLER WITH RETRY & FALLBACK ---
+
+def generate_with_fallback(client, contents, config, retries_per_model: int = 2):
+    last_err = None
+    for model_name in MODELS:
+        for attempt in range(1, retries_per_model + 1):
+            try:
+                print(f"Calling {model_name} (try {attempt}/{retries_per_model})...")
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except errors.APIError as e:
+                last_err = e
+                if e.code in (429, 503):
+                    wait = (2 ** attempt) + random.uniform(0.5, 2.0)
+                    print(f"[{e.code}] {model_name} busy/rate-limited. Sleeping {wait:.1f}s...")
+                    time.sleep(wait)
+                else:
+                    raise
+        print(f"Switching fallback model from {model_name}...")
+    raise last_err
+
+# --- 3. ORCHESTRATE THE AGENT LOOP ---
 
 def run_factory_loop(issue_title: str, issue_body: str) -> None:
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -65,7 +92,7 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
 
     system_instruction = (
         "You are an autonomous software engineering agent inside a CI/CD code factory. "
-        "Your job is to implement the requested GitHub Issue cleanly in `src/` and add thorough unit tests in `tests/`. "
+        "Your job is to implement the requested GitHub Issue cleanly in `src/` and add thorough unit tests in `test/`. "
         "Workflow rules:\n"
         "1. Always inspect existing files with `list_files` and `read_file` first.\n"
         "2. Write clean, typed Python code and matching pytest unit tests.\n"
@@ -89,8 +116,8 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
 
     for step in range(1, MAX_STEPS + 1):
         print(f"\n--- [Agent Step {step}/{MAX_STEPS}] ---")
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
+        response = generate_with_fallback(
+            client=client,
             contents=contents,
             config=config,
         )
