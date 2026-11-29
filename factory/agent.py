@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_ATTEMPTS = 5
-RETRYABLE_CODES = {429, 500, 502, 503, 504}
+RETRYABLE_CODES = {500, 502, 503, 504}
 
 
 class FileChange(BaseModel):
@@ -21,6 +21,12 @@ class FileChange(BaseModel):
 class AgentPlan(BaseModel):
     reasoning: str
     files: list[FileChange]
+
+
+class ReviewVerdict(BaseModel):
+    approved: bool
+    summary: str
+    issues: list[str]
 
 
 def _safe_path(rel_path: str) -> Path:
@@ -40,6 +46,33 @@ def read_repo_context() -> str:
             rel = p.relative_to(REPO_ROOT)
             chunks.append(f"--- FILE: {rel} ---\n{p.read_text(encoding='utf-8')}")
     return "\n\n".join(chunks) if chunks else "(No existing Python files in src/ or test/)"
+
+
+def get_changes_for_review() -> str:
+    """Capture git diff for modified files plus full contents of new untracked files."""
+    sections = []
+
+    diff_res = subprocess.run(
+        ["git", "diff", "--", "src", "test"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if diff_res.stdout.strip():
+        sections.append(f"=== GIT DIFF (MODIFIED FILES) ===\n{diff_res.stdout.strip()}")
+
+    untracked_res = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "src", "test"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    for rel_path in untracked_res.stdout.splitlines():
+        p = REPO_ROOT / rel_path
+        if p.is_file():
+            sections.append(f"=== NEW FILE: {rel_path} ===\n{p.read_text(encoding='utf-8')}")
+
+    return "\n\n".join(sections) if sections else "(No changes detected in src/ or test/)"
 
 
 def run_quality_gates() -> tuple[bool, str]:
@@ -73,40 +106,49 @@ def run_quality_gates() -> tuple[bool, str]:
 
 
 def discover_models(client: genai.Client) -> list[str]:
-    """Query the API for valid Gemini Flash models available to this key."""
-    available = []
+    """Query the API for stable Gemini Pro and Flash models available to this key."""
+    pro_models = []
+    flash_models = []
+    blocked_terms = ("embedding", "tts", "image", "audio", "live", "preview", "exp", "omni")
+
     try:
         for m in client.models.list():
             name = m.name.replace("models/", "")
             actions = getattr(m, "supported_actions", None) or []
             supports_gen = (not actions) or ("generateContent" in actions)
-            is_text_flash = (
-                "gemini" in name
-                and "flash" in name
-                and not any(x in name for x in ("embedding", "tts", "image", "audio", "live"))
-            )
-            if supports_gen and is_text_flash:
-                available.append(name)
+            if not supports_gen or "gemini" not in name:
+                continue
+            if any(term in name for term in blocked_terms):
+                continue
+
+            if "pro" in name:
+                pro_models.append(name)
+            elif "flash" in name:
+                flash_models.append(name)
     except Exception as e:
-        print(f"Warning: Model discovery failed ({e}). Falling back to default.")
+        print(f"Warning: Model discovery failed ({e}). Falling back to defaults.")
         return ["gemini-3.8-flash"]
 
-    available = sorted(set(available), reverse=True)
-    if "gemini-3.8-flash" in available:
-        available.remove("gemini-3.8-flash")
-        available.insert(0, "gemini-3.8-flash")
+    pro_models = sorted(set(pro_models), reverse=True)
+    flash_models = sorted(set(flash_models), reverse=True)
 
-    models = available[:4] if available else ["gemini-3.8-flash"]
-    print(f"Discovered valid models for this key: {models}")
+    ordered = pro_models[:2] + flash_models[:3]
+    models = ordered if ordered else ["gemini-3.8-flash"]
+    print(f"Discovered stable models for this key: {models}")
     return models
 
 
-def generate_with_fallback(client: genai.Client, models: list[str], prompt: str, config: types.GenerateContentConfig):
+def generate_with_fallback(
+    client: genai.Client,
+    models: list[str],
+    prompt: str,
+    config: types.GenerateContentConfig,
+):
     last_err = None
     for model_name in models:
-        for attempt in range(1, 5):
+        for attempt in range(1, 4):
             try:
-                print(f"Calling {model_name} (try {attempt}/4)...")
+                print(f"Calling {model_name} (try {attempt}/3)...")
                 return client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -114,22 +156,61 @@ def generate_with_fallback(client: genai.Client, models: list[str], prompt: str,
                 )
             except errors.APIError as e:
                 last_err = e
-                if e.code == 404:
-                    print(f"[404] {model_name} not supported. Skipping...")
+                if e.code in (404, 429):
+                    print(f"[{e.code}] {model_name} unavailable/rate-limited. Skipping immediately...")
                     break
                 if e.code in RETRYABLE_CODES:
-                    wait = min(30, (2 ** attempt) * 2.5) + random.uniform(0.5, 2.0)
+                    wait = min(20, (2 ** attempt) * 2) + random.uniform(0.5, 1.5)
                     print(f"[{e.code}] {model_name} busy/timeout. Sleeping {wait:.1f}s...")
                     time.sleep(wait)
                 else:
                     raise
             except Exception as e:
                 last_err = e
-                wait = min(20, attempt * 4)
+                wait = min(15, attempt * 4)
                 print(f"[NET/TIMEOUT] {model_name} error: {e}. Sleeping {wait}s...")
                 time.sleep(wait)
         print(f"Switching fallback model from {model_name}...")
     raise last_err
+
+
+def run_ai_review(
+    client: genai.Client,
+    models: list[str],
+    issue_title: str,
+    issue_body: str,
+    diff_text: str,
+) -> ReviewVerdict:
+    """Second-agent gate: Principal Engineer reviews the diff against the issue spec."""
+    reviewer_instruction = (
+        "You are a Principal Software Engineer acting as the final automated PR reviewer "
+        "in a CI/CD code factory. Static checks (ruff, mypy, pytest) have already passed.\n"
+        "Inspect the proposed code changes against the GitHub Issue specification.\n"
+        "Reject (`approved: false`) ONLY for real defects:\n"
+        "- Missing or incorrect requirements from the issue spec\n"
+        "- Unhandled edge cases, logic bugs, or unsafe input handling\n"
+        "- Weak or missing unit tests for the requested behavior\n"
+        "- Accidental deletion of existing functionality\n"
+        "Do NOT reject for minor stylistic preferences. If the implementation is solid and complete, "
+        "set `approved: true` and leave `issues` empty."
+    )
+
+    review_config = types.GenerateContentConfig(
+        system_instruction=reviewer_instruction,
+        response_mime_type="application/json",
+        response_schema=ReviewVerdict,
+        temperature=0.1,
+    )
+
+    review_prompt = (
+        f"ISSUE TITLE: {issue_title}\n"
+        f"ISSUE SPECIFICATION:\n{issue_body}\n\n"
+        f"PROPOSED CHANGES:\n{diff_text}\n"
+    )
+
+    print("\n--- [Running AI Reviewer Gate] ---")
+    response = generate_with_fallback(client, models, review_prompt, review_config)
+    return ReviewVerdict.model_validate_json(response.text)
 
 
 def run_factory_loop(issue_title: str, issue_body: str) -> None:
@@ -144,7 +225,7 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
 
     models = discover_models(client)
 
-    system_instruction = (
+    builder_instruction = (
         "You are an autonomous software engineer inside a CI/CD code factory. "
         "Given a GitHub Issue and the current codebase, output the complete file contents "
         "for all new or updated files under `src/` and `test/`. "
@@ -155,8 +236,8 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         "4. Never omit existing working functions or tests unless the issue asks to remove them."
     )
 
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
+    builder_config = types.GenerateContentConfig(
+        system_instruction=builder_instruction,
         response_mime_type="application/json",
         response_schema=AgentPlan,
         temperature=0.2,
@@ -175,13 +256,13 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         )
         if feedback:
             prompt += (
-                f"\nPREVIOUS ATTEMPT FAILED QUALITY GATES:\n{feedback}\n"
-                f"Fix all lint, type, and test errors so every gate passes."
+                f"\nPREVIOUS ATTEMPT WAS REJECTED WITH FEEDBACK:\n{feedback}\n"
+                f"Address every item above so all quality gates and the PR reviewer approve."
             )
 
-        response = generate_with_fallback(client, models, prompt, config)
+        response = generate_with_fallback(client, models, prompt, builder_config)
         plan = AgentPlan.model_validate_json(response.text)
-        print(f"Agent Reasoning: {plan.reasoning}")
+        print(f"Builder Reasoning: {plan.reasoning}")
 
         for f in plan.files:
             clean_path = f.path.lstrip("/")
@@ -192,17 +273,37 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
             target.write_text(f.content, encoding="utf-8")
             print(f"Wrote {clean_path} ({len(f.content)} bytes)")
 
+        # Gate 1: Deterministic Checks (ruff, mypy, pytest)
         passed, gate_output = run_quality_gates()
         print(gate_output)
 
-        if passed:
-            print("\n=== SUCCESS: ALL QUALITY GATES PASSED ===")
+        if not passed:
+            feedback = f"DETERMINISTIC QUALITY GATES FAILED:\n{gate_output}"
+            time.sleep(3)
+            continue
+
+        # Gate 2: AI Principal Engineer Reviewer
+        diff_text = get_changes_for_review()
+        verdict = run_ai_review(client, models, issue_title, issue_body, diff_text)
+        print(f"Reviewer Approved: {verdict.approved}")
+        print(f"Reviewer Summary: {verdict.summary}")
+        if verdict.issues:
+            for idx, item in enumerate(verdict.issues, 1):
+                print(f"  Review Issue {idx}: {item}")
+
+        if verdict.approved:
+            print("\n=== SUCCESS: ALL QUALITY GATES & AI REVIEWER APPROVED ===")
             return
 
-        feedback = gate_output
+        issues_bulleted = "\n".join(f"- {item}" for item in verdict.issues)
+        feedback = (
+            f"AI REVIEWER REJECTED THE PR:\n"
+            f"Summary: {verdict.summary}\n"
+            f"Required Fixes:\n{issues_bulleted}"
+        )
         time.sleep(3)
 
-    raise RuntimeError(f"Failed to pass quality gates after {MAX_ATTEMPTS} attempts.")
+    raise RuntimeError(f"Failed to pass gates and review after {MAX_ATTEMPTS} attempts.")
 
 
 if __name__ == "__main__":
