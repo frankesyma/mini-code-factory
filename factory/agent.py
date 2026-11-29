@@ -42,15 +42,34 @@ def read_repo_context() -> str:
     return "\n\n".join(chunks) if chunks else "(No existing Python files in src/ or test/)"
 
 
-def run_tests() -> tuple[bool, str]:
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-v"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-    )
-    output = f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-    return result.returncode == 0, output
+def run_quality_gates() -> tuple[bool, str]:
+    """Run ruff (lint), mypy (types), and pytest (tests) and combine results."""
+    gates = [
+        ("RUFF LINT", [sys.executable, "-m", "ruff", "check", "src", "test"]),
+        ("MYPY TYPES", [sys.executable, "-m", "mypy", "src", "test"]),
+        ("PYTEST", [sys.executable, "-m", "pytest", "-v"]),
+    ]
+
+    all_passed = True
+    reports = []
+
+    for name, cmd in gates:
+        result = subprocess.run(
+            cmd,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        passed = result.returncode == 0
+        if not passed:
+            all_passed = False
+        status = "PASSED" if passed else f"FAILED (exit code {result.returncode})"
+        report = f"=== {name}: {status} ===\n{result.stdout.strip()}"
+        if result.stderr.strip():
+            report += f"\nSTDERR:\n{result.stderr.strip()}"
+        reports.append(report)
+
+    return all_passed, "\n\n".join(reports)
 
 
 def discover_models(client: genai.Client) -> list[str]:
@@ -72,7 +91,6 @@ def discover_models(client: genai.Client) -> list[str]:
         print(f"Warning: Model discovery failed ({e}). Falling back to default.")
         return ["gemini-3.8-flash"]
 
-    # Prefer gemini-3.8-flash first if present, then newest remaining flash models
     available = sorted(set(available), reverse=True)
     if "gemini-3.8-flash" in available:
         available.remove("gemini-3.8-flash")
@@ -86,7 +104,7 @@ def discover_models(client: genai.Client) -> list[str]:
 def generate_with_fallback(client: genai.Client, models: list[str], prompt: str, config: types.GenerateContentConfig):
     last_err = None
     for model_name in models:
-        for attempt in range(1, 5):  # Up to 4 tries per model
+        for attempt in range(1, 5):
             try:
                 print(f"Calling {model_name} (try {attempt}/4)...")
                 return client.models.generate_content(
@@ -132,8 +150,9 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         "for all new or updated files under `src/` and `test/`. "
         "Rules:\n"
         "1. Only write files inside `src/` or `test/`.\n"
-        "2. Always include complete, working, typed Python code and comprehensive pytest unit tests.\n"
-        "3. Never omit existing working functions or tests unless the issue asks to remove them."
+        "2. Always include complete, working, properly typed Python 3.11+ code and pytest unit tests.\n"
+        "3. Your code MUST pass three deterministic gates: `ruff check` (no unused imports, sorted imports, max 100-char lines), `mypy` (valid type annotations), and `pytest`.\n"
+        "4. Never omit existing working functions or tests unless the issue asks to remove them."
     )
 
     config = types.GenerateContentConfig(
@@ -156,8 +175,8 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
         )
         if feedback:
             prompt += (
-                f"\nPREVIOUS ATTEMPT FAILED PYTEST WITH OUTPUT:\n{feedback}\n"
-                f"Fix the code or tests so that pytest passes completely."
+                f"\nPREVIOUS ATTEMPT FAILED QUALITY GATES:\n{feedback}\n"
+                f"Fix all lint, type, and test errors so every gate passes."
             )
 
         response = generate_with_fallback(client, models, prompt, config)
@@ -173,17 +192,17 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
             target.write_text(f.content, encoding="utf-8")
             print(f"Wrote {clean_path} ({len(f.content)} bytes)")
 
-        passed, test_output = run_tests()
-        print(test_output)
+        passed, gate_output = run_quality_gates()
+        print(gate_output)
 
         if passed:
-            print("\n=== SUCCESS: ALL TESTS PASSED ===")
+            print("\n=== SUCCESS: ALL QUALITY GATES PASSED ===")
             return
 
-        feedback = test_output
+        feedback = gate_output
         time.sleep(3)
 
-    raise RuntimeError(f"Failed to pass tests after {MAX_ATTEMPTS} attempts.")
+    raise RuntimeError(f"Failed to pass quality gates after {MAX_ATTEMPTS} attempts.")
 
 
 if __name__ == "__main__":
