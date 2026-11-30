@@ -54,6 +54,10 @@ def test_apply_discount():
     assert apply_discount(0.0, 50.0) == 0.0
 
 
+def test_apply_discount_decimal():
+    assert apply_discount(19.99, 15.0) == pytest.approx(16.9915)
+
+
 def test_apply_discount_boundaries():
     assert apply_discount(100.0, 0.0) == 100.0
     assert apply_discount(100.0, 100.0) == 0.0
