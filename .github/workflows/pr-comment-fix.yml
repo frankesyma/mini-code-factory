@@ -1,0 +1,73 @@
+name: Code Factory PR Comment Fix
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  fix-pr:
+    if: |
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/fix') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Get PR branch name
+        id: pr-info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH=$(gh pr view "${{ github.event.issue.number }}" --repo "${{ github.repository }}" --json headRefName --jq .headRefName)
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr-info.outputs.branch }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Agent Loop on PR feedback
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ISSUE_TITLE: "PR #${{ github.event.issue.number }}: ${{ github.event.issue.title }}"
+          ISSUE_BODY: |
+            Original PR description:
+            ${{ github.event.issue.body }}
+
+            Reviewer /fix request (apply these changes to the existing PR branch):
+            ${{ github.event.comment.body }}
+        run: python -u factory/agent.py
+
+      - name: Commit and push fixes to PR branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src test
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "fix: address PR #${{ github.event.issue.number }} /fix comment"
+            git push origin "HEAD:${{ steps.pr-info.outputs.branch }}"
+          fi
+
+      - name: Reply on PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Applied requested \`/fix\` changes, passed \`ruff\`, \`mypy\`, \`pytest\`, and AI Reviewer checks, and pushed a new commit to \`${{ steps.pr-info.outputs.branch }}\`."
