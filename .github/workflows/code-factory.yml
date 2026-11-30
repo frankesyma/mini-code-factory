@@ -34,6 +34,7 @@ jobs:
         run: python -u factory/agent.py
 
       - name: Create Pull Request
+        id: cpr
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -41,5 +42,15 @@ jobs:
           branch: "factory/issue-${{ github.event.issue.number }}"
           title: "feat: ${{ github.event.issue.title }}"
           body: |
-            Automated implementation generated and verified against `pytest` by the Code Factory agent loop.
+            Automated implementation generated and verified against `ruff`, `mypy`, `pytest`, and the AI Reviewer gate.
             Closes #${{ github.event.issue.number }}
+
+      - name: Auto-Merge Pull Request
+        if: steps.cpr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr merge "${{ steps.cpr.outputs.pull-request-number }}" \
+            --repo "${{ github.repository }}" \
+            --squash \
+            --delete-branch
