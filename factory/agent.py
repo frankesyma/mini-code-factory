@@ -1,5 +1,6 @@
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -10,6 +11,7 @@ from pydantic import BaseModel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_ATTEMPTS = 5
+SMALL_REPO_THRESHOLD = 6
 RETRYABLE_CODES = {500, 502, 503, 504}
 
 
@@ -21,6 +23,11 @@ class FileChange(BaseModel):
 class AgentPlan(BaseModel):
     reasoning: str
     files: list[FileChange]
+
+
+class FileSelection(BaseModel):
+    reasoning: str
+    files: list[str]
 
 
 class ReviewVerdict(BaseModel):
@@ -36,16 +43,85 @@ def _safe_path(rel_path: str) -> Path:
     return target
 
 
-def read_repo_context() -> str:
-    chunks = []
+def list_repo_python_files() -> list[str]:
+    """Return sorted relative paths of all Python files under src/ and test/."""
+    paths = []
     for folder in ("src", "test"):
         folder_path = REPO_ROOT / folder
         if not folder_path.exists():
             continue
         for p in sorted(folder_path.rglob("*.py")):
-            rel = p.relative_to(REPO_ROOT)
+            paths.append(str(p.relative_to(REPO_ROOT)))
+    return paths
+
+
+def extract_mentioned_paths(issue_body: str, all_files: list[str]) -> list[str]:
+    """Extract any existing src/ or test/ file paths explicitly referenced in the issue."""
+    candidates = re.findall(r"(?:src|test)/[\w/.-]+\.py", issue_body)
+    valid = [p for p in dict.fromkeys(candidates) if p in all_files]
+    return valid
+
+
+def select_relevant_files(
+    client: genai.Client,
+    models: list[str],
+    issue_title: str,
+    issue_body: str,
+) -> list[str]:
+    """Determine which files to load into the Builder's context."""
+    all_files = list_repo_python_files()
+    if not all_files:
+        return []
+
+    # Fast path: small repo -> load everything without an extra API call
+    if len(all_files) <= SMALL_REPO_THRESHOLD:
+        print(f"Small repo ({len(all_files)} files): loading all files into context.")
+        return all_files
+
+    mentioned = extract_mentioned_paths(issue_body, all_files)
+
+    # Scout call: let Gemini pick the relevant subset from the file tree
+    scout_instruction = (
+        "You are a codebase scout in a CI/CD code factory. "
+        "Given a GitHub Issue and a list of repository files, select ONLY the existing "
+        "files that need to be read or modified to implement and test the issue (typically 2-8 files). "
+        "Always include matching test files for any source files you select."
+    )
+    scout_config = types.GenerateContentConfig(
+        system_instruction=scout_instruction,
+        response_mime_type="application/json",
+        response_schema=FileSelection,
+        temperature=0.0,
+    )
+    file_tree = "\n".join(all_files)
+    scout_prompt = (
+        f"ISSUE TITLE: {issue_title}\n"
+        f"ISSUE SPECIFICATION:\n{issue_body}\n\n"
+        f"AVAILABLE FILES:\n{file_tree}\n"
+    )
+
+    print("\n--- [Running Context Scout] ---")
+    response = generate_with_fallback(client, models, scout_prompt, scout_config)
+    selection = FileSelection.model_validate_json(response.text)
+    print(f"Scout Reasoning: {selection.reasoning}")
+
+    chosen = [p for p in selection.files if p in all_files]
+    merged = list(dict.fromkeys(mentioned + chosen))
+    print(f"Scoped context files ({len(merged)}/{len(all_files)}): {merged}")
+    return merged if merged else all_files[:SMALL_REPO_THRESHOLD]
+
+
+def read_scoped_context(selected_files: list[str], all_files: list[str]) -> str:
+    """Build a prompt snapshot containing the full file tree plus contents of scoped files."""
+    tree_block = "=== REPOSITORY FILE TREE ===\n" + ("\n".join(all_files) or "(empty)")
+    chunks = [tree_block]
+
+    for rel in selected_files:
+        p = _safe_path(rel)
+        if p.is_file():
             chunks.append(f"--- FILE: {rel} ---\n{p.read_text(encoding='utf-8')}")
-    return "\n\n".join(chunks) if chunks else "(No existing Python files in src/ or test/)"
+
+    return "\n\n".join(chunks)
 
 
 def get_changes_for_review() -> str:
@@ -224,10 +300,12 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
     )
 
     models = discover_models(client)
+    all_files = list_repo_python_files()
+    selected_files = select_relevant_files(client, models, issue_title, issue_body)
 
     builder_instruction = (
         "You are an autonomous software engineer inside a CI/CD code factory. "
-        "Given a GitHub Issue and the current codebase, output the complete file contents "
+        "Given a GitHub Issue and the scoped codebase files, output the complete file contents "
         "for all new or updated files under `src/` and `test/`. "
         "Rules:\n"
         "1. Only write files inside `src/` or `test/`.\n"
@@ -247,12 +325,13 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         print(f"\n=== [Factory Attempt {attempt}/{MAX_ATTEMPTS}] ===")
-        repo_snapshot = read_repo_context()
+        all_files = list_repo_python_files()
+        repo_snapshot = read_scoped_context(selected_files, all_files)
 
         prompt = (
             f"ISSUE TITLE: {issue_title}\n"
             f"ISSUE SPECIFICATION:\n{issue_body}\n\n"
-            f"CURRENT CODEBASE:\n{repo_snapshot}\n"
+            f"SCOPED CODEBASE CONTEXT:\n{repo_snapshot}\n"
         )
         if feedback:
             prompt += (
@@ -271,6 +350,8 @@ def run_factory_loop(issue_title: str, issue_body: str) -> None:
             target = _safe_path(clean_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(f.content, encoding="utf-8")
+            if clean_path not in selected_files:
+                selected_files.append(clean_path)
             print(f"Wrote {clean_path} ({len(f.content)} bytes)")
 
         # Gate 1: Deterministic Checks (ruff, mypy, pytest)

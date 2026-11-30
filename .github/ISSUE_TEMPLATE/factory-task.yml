@@ -1,0 +1,45 @@
+name: Code Factory Task
+description: Submit a structured specification for the autonomous Code Factory to implement and PR.
+title: "[Factory]: "
+labels: ["agent-build"]
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective
+      description: What feature, bug fix, or refactor should the factory implement?
+      placeholder: Add a compound interest calculator function to the math utilities.
+    validations:
+      required: true
+
+  - type: textarea
+    id: target_files
+    attributes:
+      label: Target Files (Optional)
+      description: List specific files under src/ or test/ to scope context (one per line or comma-separated). Leave blank to let the Scout agent auto-discover them.
+      placeholder: |
+        src/calculator.py
+        test/test_calculator.py
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Verifiable behaviors and edge cases that must be covered by code and pytest unit tests.
+      placeholder: |
+        - Function signature: compound_interest(principal: float, rate: float, times_per_year: int, years: float) -> float
+        - Raise ValueError if principal < 0, rate < 0, times_per_year <= 0, or years < 0
+        - Unit tests cover standard cases, zero rate, and all ValueError conditions
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints & Non-Goals (Optional)
+      description: Any architectural boundaries, dependency restrictions, or things NOT to change.
+      placeholder: Use Python standard library only. Do not alter existing function signatures.
+    validations:
+      required: false
